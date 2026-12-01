@@ -11,6 +11,7 @@ export function registerManageRichMenus(server: McpServer): void {
       richMenuId: z.string().optional().describe("Rich menu ID (required for delete, set_default)"),
       accountId: z.string().optional().describe("LINE account internal UUID. Required when several accounts are active (otherwise the default token is used and LINE returns 401)"),
     },
+    { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     async ({ action, richMenuId, accountId }) => {
       try {
         const client = getClient();

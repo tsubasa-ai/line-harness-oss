@@ -1,3 +1,4 @@
+import { createAuthorizedRouter } from '../middleware/authorized-router.js';
 import { validateMessageContent, parseMessageGroup, packMessageItems } from '@line-crm/shared';
 import { buildMessages } from '../services/message-group.js';
 import { BroadcastDeliveryError } from '../services/broadcast-delivery-error.js';
@@ -36,7 +37,7 @@ import {
   renderBroadcastMessageContent,
 } from '../services/render-message.js';
 
-const broadcasts = new Hono<Env>();
+const broadcasts = createAuthorizedRouter<Env>();
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -1082,7 +1083,8 @@ broadcasts.post('/api/broadcasts/:id/fetch-insight', async (c) => {
       if (accountId) {
         const { getLineAccountById } = await import('@line-crm/db');
         const account = await getLineAccountById(c.env.DB, accountId);
-        if (account) accessToken = account.channel_access_token;
+        if (!account) throw new Error('Insight LINE account not found');
+        accessToken = account.channel_access_token;
       }
       const lineClient = new LineClient(accessToken);
       const response = await lineClient.getMessageEventInsight(lineRequestId) as Record<string, unknown>;
@@ -1158,7 +1160,8 @@ broadcasts.post('/api/broadcasts/:id/fetch-insight', async (c) => {
       if (accountId) {
         const { getLineAccountById } = await import('@line-crm/db');
         const account = await getLineAccountById(c.env.DB, accountId);
-        if (account) accessToken = account.channel_access_token;
+        if (!account) throw new Error('Insight LINE account not found');
+        accessToken = account.channel_access_token;
       }
       const lineClient = new LineClient(accessToken);
       const response = await lineClient.getUnitInsight(aggregationUnit, sentDate, sentDate) as Record<string, unknown>;

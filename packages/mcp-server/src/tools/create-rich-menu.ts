@@ -51,6 +51,7 @@ export function registerCreateRichMenu(server: McpServer): void {
         .optional()
         .describe("LINE account internal UUID. Required when several accounts are active (otherwise the default token is used and LINE returns 401)"),
     },
+    { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
     async ({ name, chatBarText, size, selected, areas, imageData, imageContentType, setAsDefault, accountId }) => {
       try {
         const client = getClient();
