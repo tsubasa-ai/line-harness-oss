@@ -1,4 +1,5 @@
 import { createAuthorizedRouter } from '../middleware/authorized-router.js';
+import { claimBroadcastStart } from '../services/broadcast-start-claim.js';
 import { validateMessageContent, parseMessageGroup, packMessageItems } from '@line-crm/shared';
 import { buildMessages } from '../services/message-group.js';
 import { BroadcastDeliveryError } from '../services/broadcast-delivery-error.js';
@@ -13,7 +14,7 @@ import {
 import type { Broadcast as DbBroadcast, BroadcastMessageType, BroadcastTargetType } from '@line-crm/db';
 import { LineClient } from '@line-crm/line-sdk';
 import { processBroadcastSend, buildMessage, processQueuedBroadcasts } from '../services/broadcast.js';
-import { BroadcastSenderError, resolveBroadcastSender } from '../services/broadcast-sender.js';
+import { BroadcastSenderError, resolveBroadcastSender, resolveSingleBroadcastClient } from '../services/broadcast-sender.js';
 import { LinePlanQuotaError } from '../services/quota-alert.js';
 import {
   getQuotaUsage,
@@ -390,6 +391,16 @@ broadcasts.post('/api/broadcasts', async (c) => {
       }
     }
 
+    // multi-account-dedup picks senders from accountIds; lineAccountId is not used there.
+    if (body.lineAccountId != null && body.targetType !== 'multi-account-dedup') {
+      if (typeof body.lineAccountId !== 'string' || !body.lineAccountId.trim()) {
+        return c.json({ success: false, error: 'lineAccountId must be a non-empty string' }, 400);
+      }
+      if (!await getLineAccountById(c.env.DB, body.lineAccountId)) {
+        return c.json({ success: false, error: 'LINE account not found' }, 400);
+      }
+    }
+
     // NOTE: do not "helpfully" fill in line_account_id when the caller omits it.
     // A NULL here does leave messages_log.line_account_id NULL (so those sends fall
     // out of per-account views), but pinning an account changes *who receives the
@@ -653,13 +664,11 @@ broadcasts.post('/api/broadcasts/:id/send', async (c) => {
       if (quota.monthlyMessages.max > 0 && wouldExceedMonthlyQuota(quota, total)) {
         return c.json({ success: false, error: 'quota_exceeded', quota }, 403);
       }
-      const lockResult = await c.env.DB.prepare(
-        `UPDATE broadcasts
-            SET status = 'sending', batch_offset = 0, total_count = ?, segment_conditions = ?
-          WHERE id = ? AND status IN ('draft','scheduled')`,
-      ).bind(total, JSON.stringify(segmentAudience), id).run();
-      if (!lockResult.meta.changes) {
-        return c.json({ success: false, error: 'Broadcast is already sent or sending' }, 409);
+      const claimed = await claimBroadcastStart(c.env.DB, existing, {
+        totalCount: total, segmentConditions: JSON.stringify(segmentAudience),
+      });
+      if (!claimed) {
+        return c.json({ success: false, error: 'Broadcast changed or is already sending' }, 409);
       }
       try {
         const ctx = c.executionCtx as ExecutionContext;
@@ -732,13 +741,11 @@ broadcasts.post('/api/broadcasts/:id/send', async (c) => {
             { type: 'tag_exists', value: existing.target_tag_id! },
           ] }
         : { operator: 'AND', rules: [{ type: 'is_following', value: true }] };
-      const lockResult = await c.env.DB.prepare(
-        `UPDATE broadcasts
-            SET status = 'sending', batch_offset = 0, total_count = ?, segment_conditions = ?
-          WHERE id = ? AND status IN ('draft','scheduled')`,
-      ).bind(total, JSON.stringify(conditions), id).run();
-      if (!lockResult.meta.changes) {
-        return c.json({ success: false, error: 'Broadcast is already sent or sending' }, 409);
+      const claimed = await claimBroadcastStart(c.env.DB, existing, {
+        totalCount: total, segmentConditions: JSON.stringify(conditions),
+      });
+      if (!claimed) {
+        return c.json({ success: false, error: 'Broadcast changed or is already sending' }, 409);
       }
 
       try {
@@ -809,11 +816,9 @@ broadcasts.post('/api/broadcasts/:id/send', async (c) => {
         return c.json({ success: false, error: 'quota_exceeded', quota }, 403);
       }
 
-      const lockResult = await c.env.DB.prepare(
-        `UPDATE broadcasts SET status = 'sending', batch_offset = 0, total_count = ? WHERE id = ? AND status IN ('draft','scheduled')`
-      ).bind(projectedTotal, id).run();
-      if (!lockResult.meta.changes) {
-        return c.json({ success: false, error: 'Broadcast is already sent or sending' }, 409);
+      const claimed = await claimBroadcastStart(c.env.DB, existing, { totalCount: projectedTotal });
+      if (!claimed) {
+        return c.json({ success: false, error: 'Broadcast changed or is already sending' }, 409);
       }
 
       // cron (5min) を待たず即時にバックグラウンド処理を起動する。waitUntil なら
@@ -850,11 +855,9 @@ broadcasts.post('/api/broadcasts/:id/send', async (c) => {
       if (followingCount > 500) {
         // Atomic lock: status='draft'|'scheduled' のときだけ status='sending' に遷移
         const tagMarker = JSON.stringify({ operator: 'AND', rules: [{ type: 'is_following', value: true }, { type: 'tag_exists', value: existing.target_tag_id }] });
-        const lockResult = await c.env.DB.prepare(
-          `UPDATE broadcasts SET status = 'sending', batch_offset = 0, segment_conditions = ? WHERE id = ? AND status IN ('draft','scheduled')`
-        ).bind(tagMarker, id).run();
-        if (!lockResult.meta.changes) {
-          return c.json({ success: false, error: 'Broadcast is already sent or sending' }, 409);
+        const claimed = await claimBroadcastStart(c.env.DB, existing, { segmentConditions: tagMarker });
+        if (!claimed) {
+          return c.json({ success: false, error: 'Broadcast changed or is already sending' }, 409);
         }
         const result = await getBroadcastById(c.env.DB, id);
         return c.json({ success: true, data: result ? serializeBroadcast(result) : null, queued: true, message: 'Broadcast queued for batch processing by Cron' }, 202);
@@ -865,27 +868,12 @@ broadcasts.post('/api/broadcasts/:id/send', async (c) => {
     // accessToken 解決は lock 前に行う (setup 失敗時に status='sending' で stuck しないため、
     // 即時送信パスには recoverStalledBroadcasts がない)
 
-    // atomic lock — 'draft' と 'scheduled' を分けて単一 UPDATE で claim する。
-    // 各 UPDATE は単一 write statement なので read-then-write transaction の
-    // SQLITE_BUSY_SNAPSHOT を引き起こさず、claim 成功時の status も WHERE 句から
-    // 一意に確定する (rollback 時の status 復元に使用)。
-    let claimedStatus: 'draft' | 'scheduled' | null = null;
-    const draftClaim = await c.env.DB.prepare(
-      `UPDATE broadcasts SET status = 'sending' WHERE id = ? AND status = 'draft'`
-    ).bind(id).run();
-    if (draftClaim.meta.changes) {
-      claimedStatus = 'draft';
-    } else {
-      const schedClaim = await c.env.DB.prepare(
-        `UPDATE broadcasts SET status = 'sending' WHERE id = ? AND status = 'scheduled'`
-      ).bind(id).run();
-      if (schedClaim.meta.changes) {
-        claimedStatus = 'scheduled';
-      }
+    // The payload, audience and schedule must still match the preflight checks.
+    const claimed = await claimBroadcastStart(c.env.DB, existing);
+    if (!claimed) {
+      return c.json({ success: false, error: 'Broadcast changed or is already sending' }, 409);
     }
-    if (!claimedStatus) {
-      return c.json({ success: false, error: 'Broadcast is already sent or sending' }, 409);
-    }
+    const claimedStatus = existing.status;
 
     // processBroadcastSend は内部の try/catch で multicast 失敗を 'draft' に戻すが、
     // 冒頭 (updateBroadcastStatus / getBroadcastById / autoTrackContent / buildMessage) で
@@ -995,11 +983,11 @@ broadcasts.post('/api/broadcasts/:id/send-segment', async (c) => {
     }
 
     // Atomic lock: status='draft'|'scheduled' のときだけ status='sending' に遷移
-    const lockResult = await c.env.DB.prepare(
-      `UPDATE broadcasts SET status = 'sending', batch_offset = 0, segment_conditions = ? WHERE id = ? AND status IN ('draft','scheduled')`
-    ).bind(JSON.stringify(body.conditions), id).run();
-    if (!lockResult.meta.changes) {
-      return c.json({ success: false, error: 'Broadcast is already sent or sending' }, 409);
+    const claimed = await claimBroadcastStart(c.env.DB, existing, {
+      segmentConditions: JSON.stringify(body.conditions),
+    });
+    if (!claimed) {
+      return c.json({ success: false, error: 'Broadcast changed or is already sending' }, 409);
     }
 
     const result = await getBroadcastById(c.env.DB, id);
@@ -1078,15 +1066,9 @@ broadcasts.post('/api/broadcasts/:id/fetch-insight', async (c) => {
 
     if (lineRequestId) {
       // broadcast API ('all') 経由の insight: 単一 lineRequestId で取れる
-      const accountId = rawBroadcast?.line_account_id || null;
-      let accessToken = c.env.LINE_CHANNEL_ACCESS_TOKEN;
-      if (accountId) {
-        const { getLineAccountById } = await import('@line-crm/db');
-        const account = await getLineAccountById(c.env.DB, accountId);
-        if (!account) throw new Error('Insight LINE account not found');
-        accessToken = account.channel_access_token;
-      }
-      const lineClient = new LineClient(accessToken);
+      const lineClient = await resolveSingleBroadcastClient(
+        c.env.DB, rawBroadcast?.line_account_id ?? null, new LineClient(c.env.LINE_CHANNEL_ACCESS_TOKEN), 'insight',
+      );
       const response = await lineClient.getMessageEventInsight(lineRequestId) as Record<string, unknown>;
       const overview = response.overview as Record<string, unknown> | undefined;
       delivered = (overview?.delivered as number) ?? null;
@@ -1155,15 +1137,9 @@ broadcasts.post('/api/broadcasts/:id/fetch-insight', async (c) => {
       rawResponse = JSON.stringify({ perAccount: responses });
     } else if (aggregationUnit) {
       // tag broadcast (単一アカ): 既存パス
-      const accountId = rawBroadcast?.line_account_id || null;
-      let accessToken = c.env.LINE_CHANNEL_ACCESS_TOKEN;
-      if (accountId) {
-        const { getLineAccountById } = await import('@line-crm/db');
-        const account = await getLineAccountById(c.env.DB, accountId);
-        if (!account) throw new Error('Insight LINE account not found');
-        accessToken = account.channel_access_token;
-      }
-      const lineClient = new LineClient(accessToken);
+      const lineClient = await resolveSingleBroadcastClient(
+        c.env.DB, rawBroadcast?.line_account_id ?? null, new LineClient(c.env.LINE_CHANNEL_ACCESS_TOKEN), 'insight',
+      );
       const response = await lineClient.getUnitInsight(aggregationUnit, sentDate, sentDate) as Record<string, unknown>;
       const messages = response.messages as Array<Record<string, unknown>> | undefined;
       const overview = messages?.[0] || {};
@@ -1206,6 +1182,7 @@ broadcasts.post('/api/broadcasts/:id/fetch-insight', async (c) => {
       data: { delivered, uniqueImpression, uniqueClick, uniqueMediaPlayed, openRate, clickRate },
     });
   } catch (err) {
+    if (err instanceof BroadcastSenderError) return c.json({ success: false, error: err.message }, 400);
     console.error('POST /api/broadcasts/:id/fetch-insight error:', err);
     return c.json({ success: false, error: 'Internal server error' }, 500);
   }
