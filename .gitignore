@@ -36,4 +36,6 @@ apps/worker/dist/
 line-harness-before-*.sql
 *-d1-export*.sql
 .pnpm-store/
+playwright-report/
+test-results/
 __pycache__/
