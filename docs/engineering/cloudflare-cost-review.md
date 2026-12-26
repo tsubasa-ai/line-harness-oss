@@ -100,6 +100,15 @@ Cost Safetyワークフローは公開資格情報なしで実行し、bootstrap
 - 測定：D1の rows_read/rows_written と Workers CPU は未測定。
 - テスト：`packages/db/test/mileage-queue-ownership.test.ts`（条件がないと失敗する）。
 
+## 設計メモ：LINE 新着のメール通知（processIncomingMailNotifications）
+
+- 処理の入口・頻度：Worker の定期実行で10分に1回（144回/日・Worker/DBごと）。5分ジョブ・毎時ジョブと重ならない分に置き、1回あたりの CPU 時間を積み増さない。新しい Cron・ポーリング元は無い。secret が無ければSQLを発行しない。
+- 1操作のSQL回数 × 対象行数：新着が無い回は2文（状態1行、新着の範囲）で書込みは0。新着やログの追加がある回は状態の更新が1〜2文増える。新着の取得は `idx_messages_log_created_at` を `INDEXED BY` で固定し、前回の位置より後ろだけを最大1,000行読む。受信行だけ友だち・アカウントを主キーで引く。固定しないと `(friend_id, direction, created_at)` の全走査が選ばれることを実行計画で確認した。
+- 同時実行・再試行：送信前に状態行を compare-and-swap で5分確保し、重なった実行は送らない。メールは1回10通まで。失敗は次の10分で再試行し、24時間で打ち切る。
+- 100倍・1000倍：過去の履歴・友だち数には依存せず、前回以降に増えたログ行数に比例する。一斉配信の直後など1,000行を超える分は次回へ持ち越し、通知が遅れる。
+- 測定：D1 の rows_read/rows_written と Workers CPU は未測定。
+- テスト：`apps/worker/src/services/incoming-mail-notifier.test.ts`（履歴100・1万・10万行で処理量が一定、索引を外すと増えることを確認）。
+
 ## 料金と計測の一次資料
 
 2026-11-01確認。設計時とリリース前に更新を確認する。

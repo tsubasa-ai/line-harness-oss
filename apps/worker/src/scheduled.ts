@@ -25,6 +25,10 @@ import { sendEventBookingNotification } from './services/event-booking-notifier.
 import { sendBookingNotification } from './services/booking-notifier.js';
 import { DEFAULT_ACCOUNT_SETTINGS } from './services/booking-types.js';
 import { dispatchLineProxyLocally } from './services/local-line-proxy.js';
+import {
+  isIncomingMailTick,
+  processIncomingMailNotifications,
+} from './services/incoming-mail-notifier.js';
 import type { Env } from './index.js';
 
 /**
@@ -255,6 +259,18 @@ async function runScheduled(
   }
 
   await Promise.allSettled(jobs);
+
+  // LINE 新着のメール通知。顧客への配信・リマインドを遅らせないよう、その後に置く。
+  if (isIncomingMailTick(event)) {
+    try {
+      const result = await processIncomingMailNotifications(env, new Date());
+      if (result.sent + result.failed > 0) {
+        console.log(`[incoming-mail] sent=${result.sent} failed=${result.failed}`);
+      }
+    } catch (e) {
+      console.error('incoming-mail error:', e instanceof Error ? e.message : e);
+    }
+  }
 
   // Fetch broadcast insights (runs daily, self-throttled)
   try {
