@@ -40,6 +40,11 @@ database_id = "78390938-5ef9-4c77-8f42-3d0e51ef73a0"
 binding = "IMAGES"
 bucket_name = "line-harness-images"
 
+# LINE 新着のメール通知 (docs/INCOMING-MAIL-NOTIFY.md)。公開リポジトリなので
+# 宛先・差出人はここに書かず、secret の INCOMING_MAIL_TO / INCOMING_MAIL_FROM に置く。
+[[send_email]]
+name = "INCOMING_MAIL"
+
 # ═══════════════════════════════════════════════════════════════
 # TenantScheduler DO — 定期ジョブ (配信・リマインド・insight 取得) を自走させる。
 # binding name "TENANT_SCHEDULER" と class_name "TenantScheduler" は

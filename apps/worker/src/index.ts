@@ -124,6 +124,10 @@ export type Env = {
     MAGIC_LINK_FROM?: string;
     RESEND_API_KEY?: string;
     MAGIC_LINK_EMAIL?: SendEmail;
+    // LINE 新着のメール通知 (services/incoming-mail-notifier.ts)。TO / FROM は secret。
+    INCOMING_MAIL?: SendEmail;
+    INCOMING_MAIL_TO?: string;
+    INCOMING_MAIL_FROM?: string;
     WEBAUTHN_RP_ID?: string;
     WEBAUTHN_ENABLED?: string;
     ADMIN_EXTENSIONS?: string;
